@@ -14,7 +14,8 @@ const {
   messageDetail,
   daily,
 } = require('./lib/metrics');
-const { summaryText, groupText, messageText, tokens, money } = require('./lib/format');
+const { summaryText, groupText, messageText, tokens, money, priceConfigured } = require('./lib/format');
+const { fetchBalance } = require('./lib/billing');
 
 const name = 'qqgm-monitor';
 const inject = [];
@@ -32,6 +33,15 @@ const Config = Schema.object({
     .description('输出价格（元/百万 token）。'),
   priceCachePerM: Schema.number().min(0).default(0)
     .description('缓存命中价格（元/百万 token）；留 0 时默认按输入价。'),
+  balanceProvider: Schema.union([
+    Schema.const('auto').description('自动识别（DeepSeek / OpenRouter / Moonshot / SiliconFlow）'),
+    Schema.const('deepseek').description('DeepSeek：GET /user/balance'),
+    Schema.const('openrouter').description('OpenRouter：GET /api/v1/credits'),
+    Schema.const('moonshot').description('Moonshot：GET /v1/users/me/balance'),
+    Schema.const('siliconflow').description('SiliconFlow：GET /v1/user/info'),
+    Schema.const('none').description('不查询余额，只按 token 单价估算'),
+  ]).default('auto')
+    .description('余额/消耗查询厂家；不支持的 API 选 none 或看提示。'),
   debug: Schema.boolean().default(false)
     .description('打印每次写入/查询的调试日志。'),
 });
@@ -79,6 +89,28 @@ function apply(ctx, config) {
   const offs = [];
   let mounted = false;
   let pruneTimer = null;
+  let balanceTimer = null;
+
+  /** 查一次余额、落快照，并算今日余额差（近似账户消耗）。 */
+  const refreshBilling = async () => {
+    const sdk = findSdk();
+    let billing = null;
+    try {
+      billing = await fetchBalance(sdk && sdk.config, config.balanceProvider);
+    } catch {
+      billing = null;
+    }
+    if (billing && billing.ok) {
+      for (const item of billing.balances || []) {
+        db.recordBalance({ at: Date.now(), currency: item.currency, total: item.total });
+      }
+    }
+    const range = todayRange();
+    return {
+      billing,
+      spend: billing && billing.ok ? db.balanceToday(range.from, range.to) : null,
+    };
+  };
 
   const on = (event, handler) => {
     const sdk = findSdk();
@@ -117,6 +149,9 @@ function apply(ctx, config) {
     db.prune(config.retentionDays);
     pruneTimer = setInterval(() => db.prune(config.retentionDays), 6 * 3600_000);
     pruneTimer.unref?.();
+    refreshBilling().catch(() => {});
+    balanceTimer = setInterval(() => refreshBilling().catch(() => {}), 3600_000);
+    balanceTimer.unref?.();
 
     logger.info(`已订阅 ${offs.length} 个 SDK 事件 | 明细保留 ${config.retentionDays} 天 | 价格 入${config.priceInputPerM}/出${config.priceOutputPerM}`);
     if (config.debug) logger.info(`[debug] sdk=${sdk.version || '-'} hooks=${sdk.hooks && sdk.hooks.version}`);
@@ -143,18 +178,34 @@ function apply(ctx, config) {
       await session.send('只有主人/管理员可以查看监控。');
       return;
     }
+    const sdk = findSdk();
     const key = String(sub || '').toLowerCase();
+    const { billing, spend } = await refreshBilling();
 
     if (key === 'msg' && arg) {
-      await session.send(messageText(messageDetail(db, arg)));
+      await session.send(messageText(messageDetail(db, arg), config));
       return;
     }
 
     if (key === 'group' && arg) {
       const range = todayRange();
       const data = summary(db, { ...range, groupId: arg });
-      await session.send(groupText(data));
+      await session.send(groupText(data, billing, config, spend));
       return;
+    }
+
+    if (key === 'here' || (key === 'group' && !arg)) {
+      const gid = String(session && session.guildId || '');
+      if (gid) {
+        const range = todayRange();
+        const data = summary(db, { ...range, groupId: gid });
+        await session.send(groupText(data, billing, config, spend));
+        return;
+      }
+      if (key === 'here') {
+        await session.send('请在群里使用 [stats] here。');
+        return;
+      }
     }
 
     if (key === 'group') {
@@ -164,9 +215,10 @@ function apply(ctx, config) {
         await session.send('今天还没有分群数据。');
         return;
       }
-      const lines = ['今日分群：'];
+      const lines = ['今日分群失败率：'];
       for (const item of data.groups) {
-        lines.push(`- ${item.group_id}：${item.calls} 次 / ${tokens(item.tokens)} token / ${money(item.cost)}`);
+        const cost = priceConfigured(config) ? money(item.cost) : '成本未配置';
+        lines.push(`- ${item.group_id}：${item.calls} 次 / 失败 ${item.fail}（${((item.fail / Math.max(1, item.calls)) * 100).toFixed(1)}%） / ${tokens(item.tokens)} token / ${cost}`);
       }
       await session.send(lines.join('\n'));
       return;
@@ -189,12 +241,12 @@ function apply(ctx, config) {
     if (key === 'p95') {
       const days = Math.max(1, Math.min(90, parseInt(String(arg || '7').replace(/\D/g, ''), 10) || 7));
       const data = summary(db, daysRange(days));
-      await session.send(`${days} 天：\n${summaryText(data)}`);
+      await session.send(`${days} 天：\n${summaryText(data, billing, config, spend)}`);
       return;
     }
 
     const data = summary(db, todayRange());
-    await session.send(summaryText(data));
+    await session.send(summaryText(data, billing, config, spend));
   };
 
   ctx.command('stats [sub] [arg]', '查看 AI 调用统计')
@@ -233,6 +285,10 @@ function apply(ctx, config) {
     if (pruneTimer) {
       clearInterval(pruneTimer);
       pruneTimer = null;
+    }
+    if (balanceTimer) {
+      clearInterval(balanceTimer);
+      balanceTimer = null;
     }
     db.close();
   });

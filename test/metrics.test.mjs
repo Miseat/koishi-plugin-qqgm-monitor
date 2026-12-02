@@ -64,6 +64,7 @@ test('成功/失败/超时都进统计，并算出分位', () => {
     db.recordRendered({ traceId: 't1', renderedMs: 20, chars: 10 });
     db.recordSent({ traceId: 't1', groupId: 'g1', ok: true, sendMs: 30, e2eMs: 150, at: now + 200 });
 
+    db.recordMessage({ traceId: 't2', groupId: 'g1', userId: 'u1', messageId: 'm2', at: now + 300 });
     db.recordStart({ callId: 'c2', traceId: 't2', kind: 'reply', groupId: 'g1', model: 'm', at: now + 300 });
     db.recordEnd({
       callId: 'c2', traceId: 't2', kind: 'reply', groupId: 'g1',
@@ -71,6 +72,9 @@ test('成功/失败/超时都进统计，并算出分位', () => {
       errorKind: 'timeout', retries: 2,
       usage: { prompt_tokens: 0, completion_tokens: 0 },
     }, { prompt: 0, completion: 0, cache: 0, reasoning: 0 }, 0);
+
+    db.recordRendered({ traceId: 't2', renderedMs: 40, chars: 0 });
+    db.recordSent({ traceId: 't2', groupId: 'g1', ok: false, sendMs: 0, e2eMs: 900, at: now + 1200 });
 
     db.flush();
     const data = summary(db, { from: 0, to: Date.now() + 10000 });
@@ -83,7 +87,7 @@ test('成功/失败/超时都进统计，并算出分位', () => {
     assert.ok(data.e2e.p50 >= 150);
     assert.ok(data.model.p95 >= 600);
     assert.ok(data.overhead.p50 >= 0);
-    assert.match(summaryText(data), /失败 1（超时 1/);
+    assert.match(summaryText(data), /失败 1（失败率 50.0%；超时 1/);
 
     const detail = messageDetail(db, 't1');
     assert.ok(detail);

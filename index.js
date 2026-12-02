@@ -1,0 +1,216 @@
+/**
+ * qqgm-monitor：AI 调用监控（token/成本、延迟 P50/P95/P99、失败/重试、单消息 span）。
+ *
+ * 依赖主插件 1.5.0 的 sdk.events；不解析日志、不改主插件。
+ * 存储用 Node 24 内置 node:sqlite。
+ */
+const path = require('node:path');
+const { Schema } = require('koishi');
+const { MonitorDb } = require('./lib/db');
+const {
+  normalizeUsage,
+  computeCost,
+  summary,
+  messageDetail,
+  daily,
+} = require('./lib/metrics');
+const { summaryText, groupText, messageText, tokens, money } = require('./lib/format');
+
+const name = 'qqgm-monitor';
+const inject = [];
+
+const Config = Schema.object({
+  enabled: Schema.boolean().default(true)
+    .description('启用监控。关闭后不再订阅事件，也不写数据库。'),
+  dbFile: Schema.string().default('data/qqgm-monitor.sqlite')
+    .description('SQLite 文件（相对 Koishi 数据目录）。'),
+  retentionDays: Schema.natural().min(1).max(3650).default(30)
+    .description('原始明细保留天数；更早的按天汇总后删除。'),
+  priceInputPerM: Schema.number().min(0).default(0)
+    .description('输入价格（元/百万 token）；0 表示只统计 token 不算钱。'),
+  priceOutputPerM: Schema.number().min(0).default(0)
+    .description('输出价格（元/百万 token）。'),
+  priceCachePerM: Schema.number().min(0).default(0)
+    .description('缓存命中价格（元/百万 token）；留 0 时默认按输入价。'),
+  debug: Schema.boolean().default(false)
+    .description('打印每次写入/查询的调试日志。'),
+});
+
+function todayRange() {
+  const now = new Date();
+  const from = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  return { from, to: from + 86400_000 };
+}
+
+function daysRange(days) {
+  const to = Date.now() + 1;
+  return { from: to - Math.max(1, days) * 86400_000, to };
+}
+
+function isAdmin(sdk, session) {
+  const allowed = (sdk && sdk.config && sdk.config.allowedUserIds || []).map(String);
+  if (allowed.includes(String(session && session.userId))) return true;
+  const roles = (session && session.author && session.author.roles) || [];
+  return roles.includes('owner') || roles.includes('admin');
+}
+
+function apply(ctx, config) {
+  if (config.enabled === false) return;
+  const logger = ctx.logger('qqgm-monitor');
+  const file = path.resolve(ctx.baseDir || process.cwd(), String(config.dbFile || 'data/qqgm-monitor.sqlite'));
+
+  let db;
+  try {
+    db = new MonitorDb(file);
+  } catch (error) {
+    logger.warn(`SQLite 初始化失败，监控不启用：${String(error)}`);
+    return;
+  }
+  logger.info(`数据库 ${file}`);
+
+  const findSdk = () => {
+    try {
+      return ctx.root.get('qqgmSdk');
+    } catch {
+      return null;
+    }
+  };
+
+  const offs = [];
+  let mounted = false;
+  let pruneTimer = null;
+
+  const on = (event, handler) => {
+    const sdk = findSdk();
+    if (!sdk || !sdk.events || typeof sdk.events.on !== 'function') return false;
+    offs.push(sdk.events.on(event, handler));
+    return true;
+  };
+
+  const mount = (sdk) => {
+    mounted = true;
+    on('message.received', (payload) => {
+      if (config.debug) logger.info(`[event] message ${payload.traceId}`);
+      db.recordMessage(payload);
+    });
+    on('ai.request.start', (payload) => {
+      db.recordStart(payload);
+    });
+    on('ai.request.end', (payload) => {
+      const usage = normalizeUsage(payload.usage);
+      const cost = computeCost(usage, config, payload.model);
+      if (config.debug) {
+        logger.info(`[event] model ${payload.kind} ${payload.status} ${payload.modelMs}ms in=${usage.prompt} out=${usage.completion}`);
+      }
+      db.recordEnd(payload, usage, cost);
+    });
+    on('ai.reply.rendered', (payload) => {
+      db.recordRendered(payload);
+    });
+    on('ai.reply.sent', (payload) => {
+      db.recordSent(payload);
+    });
+    on('memory.committed', (payload) => {
+      db.recordMemory(payload);
+    });
+
+    db.prune(config.retentionDays);
+    pruneTimer = setInterval(() => db.prune(config.retentionDays), 6 * 3600_000);
+    pruneTimer.unref?.();
+
+    logger.info(`已订阅 ${offs.length} 个 SDK 事件 | 明细保留 ${config.retentionDays} 天 | 价格 入${config.priceInputPerM}/出${config.priceOutputPerM}`);
+    if (config.debug) logger.info(`[debug] sdk=${sdk.version || '-'} hooks=${sdk.hooks && sdk.hooks.version}`);
+  };
+
+  const tryMount = () => {
+    if (mounted) return true;
+    const sdk = findSdk();
+    if (!sdk || !sdk.events || typeof sdk.events.on !== 'function') return false;
+    mount(sdk);
+    return true;
+  };
+
+  if (!tryMount()) {
+    ctx.on('ready', () => {
+      if (!tryMount()) {
+        logger.warn('未找到 qqgmSdk 事件总线：请确认主插件 >= 1.5.0 且已启用');
+      }
+    });
+  }
+
+  ctx.command('stats [sub] [arg]', '查看 AI 调用统计')
+    .action(async ({ session }, sub, arg) => {
+      if (!isAdmin(findSdk(), session)) {
+        await session.send('只有主人/管理员可以查看监控。');
+        return;
+      }
+      const sdk = findSdk();
+      const key = String(sub || '').toLowerCase();
+
+      if (key === 'msg' && arg) {
+        await session.send(messageText(messageDetail(db, arg)));
+        return;
+      }
+
+      if (key === 'group' && arg) {
+        const range = todayRange();
+        const data = summary(db, { ...range, groupId: arg });
+        await session.send(groupText(data));
+        return;
+      }
+
+      if (key === 'group') {
+        const range = todayRange();
+        const data = summary(db, { ...range });
+        if (!data.groups.length) {
+          await session.send('今天还没有分群数据。');
+          return;
+        }
+        const lines = ['今日分群：'];
+        for (const item of data.groups) {
+          lines.push(`- ${item.group_id}：${item.calls} 次 / ${tokens(item.tokens)} token / ${money(item.cost)}`);
+        }
+        await session.send(lines.join('\n'));
+        return;
+      }
+
+      if (key === 'daily') {
+        const rows = daily(db, daysRange(7));
+        if (!rows.length) {
+          await session.send('最近 7 天没有数据。');
+          return;
+        }
+        const lines = ['最近 7 天：'];
+        for (const row of rows) {
+          lines.push(`- ${row.day}：${row.calls} 次 / ${tokens(row.prompt_tokens + row.completion_tokens)} token / ${money(row.cost)}`);
+        }
+        await session.send(lines.join('\n'));
+        return;
+      }
+
+      if (key === 'p95') {
+        const days = Math.max(1, Math.min(90, parseInt(String(arg || '7').replace(/\D/g, ''), 10) || 7));
+        const data = summary(db, daysRange(days));
+        await session.send(`${days} 天：\n${summaryText(data)}`);
+        return;
+      }
+
+      const data = summary(db, todayRange());
+      await session.send(summaryText(data));
+    });
+
+  ctx.on('dispose', () => {
+    for (const off of offs) {
+      try { off(); } catch { /* ignore */ }
+    }
+    offs.length = 0;
+    mounted = false;
+    if (pruneTimer) {
+      clearInterval(pruneTimer);
+      pruneTimer = null;
+    }
+    db.close();
+  });
+}
+
+module.exports = { name, inject, Config, apply };

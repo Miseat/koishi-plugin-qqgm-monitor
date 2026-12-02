@@ -2,6 +2,13 @@
 
 本文件记录所有值得注意的变更。版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.0.1
+
+### 改进
+
+- 支持 `[stats]` 方括号写法（`[stats] group 123` / `[stats] msg <trace>` / `[stats] p95 7d`），
+  和 `stats` 指令共用同一套输出与权限检查。
+
 ## 1.0.0
 
 ### 首个版本

@@ -138,66 +138,81 @@ function apply(ctx, config) {
     });
   }
 
+  const runStats = async (session, sub, arg) => {
+    if (!isAdmin(findSdk(), session)) {
+      await session.send('只有主人/管理员可以查看监控。');
+      return;
+    }
+    const key = String(sub || '').toLowerCase();
+
+    if (key === 'msg' && arg) {
+      await session.send(messageText(messageDetail(db, arg)));
+      return;
+    }
+
+    if (key === 'group' && arg) {
+      const range = todayRange();
+      const data = summary(db, { ...range, groupId: arg });
+      await session.send(groupText(data));
+      return;
+    }
+
+    if (key === 'group') {
+      const range = todayRange();
+      const data = summary(db, { ...range });
+      if (!data.groups.length) {
+        await session.send('今天还没有分群数据。');
+        return;
+      }
+      const lines = ['今日分群：'];
+      for (const item of data.groups) {
+        lines.push(`- ${item.group_id}：${item.calls} 次 / ${tokens(item.tokens)} token / ${money(item.cost)}`);
+      }
+      await session.send(lines.join('\n'));
+      return;
+    }
+
+    if (key === 'daily') {
+      const rows = daily(db, daysRange(7));
+      if (!rows.length) {
+        await session.send('最近 7 天没有数据。');
+        return;
+      }
+      const lines = ['最近 7 天：'];
+      for (const row of rows) {
+        lines.push(`- ${row.day}：${row.calls} 次 / ${tokens(row.prompt_tokens + row.completion_tokens)} token / ${money(row.cost)}`);
+      }
+      await session.send(lines.join('\n'));
+      return;
+    }
+
+    if (key === 'p95') {
+      const days = Math.max(1, Math.min(90, parseInt(String(arg || '7').replace(/\D/g, ''), 10) || 7));
+      const data = summary(db, daysRange(days));
+      await session.send(`${days} 天：\n${summaryText(data)}`);
+      return;
+    }
+
+    const data = summary(db, todayRange());
+    await session.send(summaryText(data));
+  };
+
   ctx.command('stats [sub] [arg]', '查看 AI 调用统计')
-    .action(async ({ session }, sub, arg) => {
-      if (!isAdmin(findSdk(), session)) {
-        await session.send('只有主人/管理员可以查看监控。');
-        return;
-      }
-      const sdk = findSdk();
-      const key = String(sub || '').toLowerCase();
+    .action(({ session }, sub, arg) => runStats(session, sub, arg));
 
-      if (key === 'msg' && arg) {
-        await session.send(messageText(messageDetail(db, arg)));
-        return;
-      }
-
-      if (key === 'group' && arg) {
-        const range = todayRange();
-        const data = summary(db, { ...range, groupId: arg });
-        await session.send(groupText(data));
-        return;
-      }
-
-      if (key === 'group') {
-        const range = todayRange();
-        const data = summary(db, { ...range });
-        if (!data.groups.length) {
-          await session.send('今天还没有分群数据。');
-          return;
-        }
-        const lines = ['今日分群：'];
-        for (const item of data.groups) {
-          lines.push(`- ${item.group_id}：${item.calls} 次 / ${tokens(item.tokens)} token / ${money(item.cost)}`);
-        }
-        await session.send(lines.join('\n'));
-        return;
-      }
-
-      if (key === 'daily') {
-        const rows = daily(db, daysRange(7));
-        if (!rows.length) {
-          await session.send('最近 7 天没有数据。');
-          return;
-        }
-        const lines = ['最近 7 天：'];
-        for (const row of rows) {
-          lines.push(`- ${row.day}：${row.calls} 次 / ${tokens(row.prompt_tokens + row.completion_tokens)} token / ${money(row.cost)}`);
-        }
-        await session.send(lines.join('\n'));
-        return;
-      }
-
-      if (key === 'p95') {
-        const days = Math.max(1, Math.min(90, parseInt(String(arg || '7').replace(/\D/g, ''), 10) || 7));
-        const data = summary(db, daysRange(days));
-        await session.send(`${days} 天：\n${summaryText(data)}`);
-        return;
-      }
-
-      const data = summary(db, todayRange());
-      await session.send(summaryText(data));
+  // 兼容方括号写法：[stats] / [stats] msg <trace> / [stats] group 123
+  ctx.on('message', (session) => {
+    const text = String(session && session.content || '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\[CQ:[^\]]+\]/g, ' ')
+      .trim();
+    const match = /^\[stats\](?:\s+([\s\S]*))?$/i.exec(text);
+    if (!match) return;
+    const parts = String(match[1] || '').trim().split(/\s+/).filter(Boolean);
+    runStats(session, parts[0], parts[1]).catch((error) => {
+      logger.warn(`[stats] ${String(error)}`);
     });
+  });
 
   ctx.on('dispose', () => {
     for (const off of offs) {

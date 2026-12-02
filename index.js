@@ -201,18 +201,28 @@ function apply(ctx, config) {
     .action(({ session }, sub, arg) => runStats(session, sub, arg));
 
   // 兼容方括号写法：[stats] / [stats] msg <trace> / [stats] group 123
-  ctx.on('message', (session) => {
+  const onBracketStats = async (session) => {
     const text = String(session && session.content || '')
       .replace(/<[^>]+>/g, ' ')
       .replace(/\[CQ:[^\]]+\]/g, ' ')
       .trim();
     const match = /^\[stats\](?:\s+([\s\S]*))?$/i.exec(text);
-    if (!match) return;
+    if (!match) return false;
     const parts = String(match[1] || '').trim().split(/\s+/).filter(Boolean);
-    runStats(session, parts[0], parts[1]).catch((error) => {
-      logger.warn(`[stats] ${String(error)}`);
+    await runStats(session, parts[0], parts[1]);
+    return true;
+  };
+  if (typeof ctx.middleware === 'function') {
+    // 前置换行：命中 [stats] 后不再往下传，避免 AI 把统计指令当聊天回复
+    ctx.middleware(async (session, next) => {
+      if (await onBracketStats(session)) return;
+      return next();
+    }, true);
+  } else {
+    ctx.on('message', (session) => {
+      onBracketStats(session).catch((error) => logger.warn(`[stats] ${String(error)}`));
     });
-  });
+  }
 
   ctx.on('dispose', () => {
     for (const off of offs) {

@@ -2,6 +2,13 @@
 
 本文件记录所有值得注意的变更。版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.1.1
+
+### 改进
+
+- 延迟口径改为「处理 E2E」：读取主插件 `ai.reply.sent` 的 `humanDelayMs`，从 E2E 中扣除拟人延迟后再算 P50/P95/P99；
+- `messages` 表新增 `human_delay_ms`，老库启动时自动迁移，旧数据按 0 处理。
+
 ## 1.1.0
 
 ### 新增

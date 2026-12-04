@@ -15,7 +15,8 @@ const {
   daily,
 } = require('./lib/metrics');
 const { summaryText, groupText, messageText, tokens, money, priceConfigured } = require('./lib/format');
-const { fetchBalance } = require('./lib/billing');
+const { fetchBalance, detectProvider } = require('./lib/billing');
+const { createPricing } = require('./lib/pricing');
 
 const name = 'qqgm-monitor';
 const inject = [];
@@ -33,6 +34,27 @@ const Config = Schema.object({
     .description('输出价格（元/百万 token）。'),
   priceCachePerM: Schema.number().min(0).default(0)
     .description('缓存命中价格（元/百万 token）；留 0 时默认按输入价。'),
+  priceSource: Schema.union([
+    Schema.const('auto').description('自动：内置官方价 + LiteLLM 在线价目表'),
+    Schema.const('builtin').description('只用内置官方价（DeepSeek / Moonshot）'),
+    Schema.const('off').description('关闭自动匹配，只用上面的手动单价'),
+  ]).default('auto')
+    .description('自动计费来源；手动 pricing 表始终最优先。'),
+  usdToCny: Schema.number().min(0).default(7.2)
+    .description('LiteLLM 价目表是美元价，按这个汇率换算成人民币。'),
+  priceRefreshHours: Schema.natural().min(1).max(720).default(24)
+    .description('在线价目表刷新间隔（小时）。'),
+  pricing: Schema.array(Schema.object({
+    model: Schema.string().required()
+      .description('模型名；支持 deepseek-* 这种通配。'),
+    input: Schema.number().min(0).default(0)
+      .description('输入价（元/百万 token，缓存未命中）。'),
+    output: Schema.number().min(0).default(0)
+      .description('输出价（元/百万 token）。'),
+    cache: Schema.number().min(0).default(0)
+      .description('缓存命中价（元/百万 token）；0 表示按输入价。'),
+  })).role('table').default([])
+    .description('手动覆盖指定模型的价格，优先于自动匹配。'),
   balanceProvider: Schema.union([
     Schema.const('auto').description('自动识别（DeepSeek / OpenRouter / Moonshot / SiliconFlow）'),
     Schema.const('deepseek').description('DeepSeek：GET /user/balance'),
@@ -90,6 +112,8 @@ function apply(ctx, config) {
   let mounted = false;
   let pruneTimer = null;
   let balanceTimer = null;
+  let pricingTimer = null;
+  let pricing = null;
 
   /** 查一次余额、落快照，并算今日余额差（近似账户消耗）。 */
   const refreshBilling = async () => {
@@ -121,6 +145,35 @@ function apply(ctx, config) {
 
   const mount = (sdk) => {
     mounted = true;
+
+    const provider = config.balanceProvider === 'auto'
+      ? detectProvider(sdk.config)
+      : config.balanceProvider;
+    pricing = createPricing({
+      config,
+      logger,
+      provider,
+      cacheFile: path.join(ctx.baseDir || process.cwd(), 'data/qqgm-monitor-prices.json'),
+    });
+    const recalcCosts = () => {
+      try {
+        const changed = db.recalcZeroCosts((row) => computeCost({
+          prompt: row.prompt_tokens || 0,
+          completion: row.completion_tokens || 0,
+          cache: row.cache_tokens || 0,
+          reasoning: 0,
+        }, config, row.model, row.started_at, pricing));
+        if (changed) logger.info(`已按当前价目表回填 ${changed} 条历史调用的成本`);
+      } catch (error) {
+        logger.warn(`历史成本回填失败：${String(error)}`);
+      }
+    };
+    const refreshPricing = () => pricing.refresh()
+      .then(() => recalcCosts(), () => recalcCosts());
+    refreshPricing();
+    pricingTimer = setInterval(refreshPricing, Math.max(1, Number(config.priceRefreshHours) || 24) * 3600_000);
+    pricingTimer.unref?.();
+
     on('message.received', (payload) => {
       if (config.debug) logger.info(`[event] message ${payload.traceId}`);
       db.recordMessage(payload);
@@ -130,7 +183,8 @@ function apply(ctx, config) {
     });
     on('ai.request.end', (payload) => {
       const usage = normalizeUsage(payload.usage);
-      const cost = computeCost(usage, config, payload.model);
+      const at = payload.startedAt || payload.endedAt || Date.now();
+      const cost = computeCost(usage, config, payload.model, at, pricing);
       if (config.debug) {
         logger.info(`[event] model ${payload.kind} ${payload.status} ${payload.modelMs}ms in=${usage.prompt} out=${usage.completion}`);
       }
@@ -153,7 +207,7 @@ function apply(ctx, config) {
     balanceTimer = setInterval(() => refreshBilling().catch(() => {}), 3600_000);
     balanceTimer.unref?.();
 
-    logger.info(`已订阅 ${offs.length} 个 SDK 事件 | 明细保留 ${config.retentionDays} 天 | 价格 入${config.priceInputPerM}/出${config.priceOutputPerM}`);
+    logger.info(`已订阅 ${offs.length} 个 SDK 事件 | 明细保留 ${config.retentionDays} 天 | 手动价 入${config.priceInputPerM}/出${config.priceOutputPerM} | 自动计费 ${config.priceSource}（${provider}）`);
     if (config.debug) logger.info(`[debug] sdk=${sdk.version || '-'} hooks=${sdk.hooks && sdk.hooks.version}`);
   };
 

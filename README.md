@@ -1,8 +1,24 @@
 # @nestim/koishi-plugin-qqgm-monitor
 
-AI 调用监控插件，配合 [`@nestim/koishi-plugin-qq-group-manager`](https://github.com/Miseat/koishi-plugin-qq-group-manager) **>= 1.5.0** 使用。
+> **这是主插件 [`@nestim/koishi-plugin-qq-group-manager`](https://github.com/Miseat/koishi-plugin-qq-group-manager) 的附属插件。**
+> 主插件负责群管与 AI 调用；本插件只订阅它通过 `qqgmSdk.events` 发出的事件并落库统计。
+> 需要先安装并启用主插件（>= 1.5.0，推荐 1.7.2+）。
+
+AI 调用监控插件：Token/成本、延迟分位、失败率、余额、单消息 span。
 
 **不解析日志、不改主插件**：订阅 SDK v1 的 `ai.request.*` / `ai.reply.*` 事件，写入 SQLite。
+
+## 相关插件
+
+| 插件 | 作用 |
+| --- | --- |
+| [`@nestim/koishi-plugin-qq-group-manager`](https://github.com/Miseat/koishi-plugin-qq-group-manager) | **主插件**：群管、消息管控、记忆、AI 回复、识图、定时提醒 |
+| **[`@nestim/koishi-plugin-qqgm-monitor`](https://github.com/Miseat/koishi-plugin-qqgm-monitor)** | **本插件**：监控与计费 |
+| [`@nestim/koishi-plugin-qqgm-webui`](https://github.com/Miseat/koishi-plugin-qqgm-webui) | 图形化管理台：总览/监控页直接读本插件的数据 |
+| [`@nestim/koishi-plugin-qqgm-sqlite`](https://github.com/Miseat/koishi-plugin-qqgm-sqlite) | 统一数据库（记忆/黑名单/词库），监控数据不并入 |
+| [`@nestim/koishi-plugin-qqgm-chat-style`](https://github.com/Miseat/koishi-plugin-qqgm-chat-style) | 聊天风格 |
+| [`@nestim/koishi-plugin-qqgm-meme`](https://github.com/Miseat/koishi-plugin-qqgm-meme) | 表情包 |
+| [`@nestim/koishi-plugin-qqgm-private`](https://github.com/Miseat/koishi-plugin-qqgm-private) | 私聊回复与主动私发 |
 
 ## 指标
 
@@ -42,9 +58,13 @@ AI 调用监控插件，配合 [`@nestim/koishi-plugin-qq-group-manager`](https:
 
 ## 余额与成本
 
-- **成本**：按 token 单价估算。默认单价是 0，所以显示“成本未配置”，不是 API 不支持；在配置里填 `priceInputPerM / priceOutputPerM` 即可。
-- **余额**：选 `balanceProvider` 对应厂家后查询真实账户余额，并记录快照，显示“今日账户消耗约 ¥X（余额 A → B）”。
-- 支持：DeepSeek、OpenRouter、Moonshot、SiliconFlow；其他 API 选 `none`，只按 token 估算。
+- **成本**：优先按 `pricing` 手动表；没有手动价时自动匹配：
+  - DeepSeek 官方峰谷价（`deepseek-flash` / `deepseek-v4-pro`，按北京时间高峰/空闲自动切换）；
+  - Moonshot 官方价（`moonshot-v1-8k/32k/128k`）；
+  - 其他模型按模型名从 LiteLLM 公共价目表匹配，按 `usdToCny` 汇率换算成人民币；
+  - 都匹配不到时显示“成本未配置”，可手动填 `priceInputPerM / priceOutputPerM` 或 `pricing` 表覆盖。
+- **余额**：选 `balanceProvider` 对应厂家后查询真实账户余额并记录快照；余额只是参考，成本不再依赖余额差。
+- 支持：DeepSeek、OpenRouter、Moonshot、SiliconFlow；其他 API 选 `none`，只按 token 自动估算。
 
 ## 存储
 
@@ -60,7 +80,11 @@ AI 调用监控插件，配合 [`@nestim/koishi-plugin-qq-group-manager`](https:
 | 启用 | `true` | 关闭后不订阅事件 |
 | 数据库文件 | `data/qqgm-monitor.sqlite` | 相对 Koishi 数据目录 |
 | 明细保留天数 | `30` | 更早按天汇总 |
-| 输入价格 | `0` | 元/百万 token；0 表示只统计 token |
+| 自动计费 | `auto` | `auto` / `builtin` / `off` |
+| 美元汇率 | `7.2` | LiteLLM 美元价换算人民币 |
+| 价目表刷新 | `24` | 在线价目表刷新间隔（小时） |
+| 手动价格表 | `[]` | 按模型覆盖，支持 `deepseek-*` 通配 |
+| 输入价格 | `0` | 元/百万 token；0 表示交给自动匹配 |
 | 输出价格 | `0` | 元/百万 token |
 | 缓存价格 | `0` | 元/百万 token；0 时按输入价 |
 | 余额查询厂家 | `auto` | `auto` / `deepseek` / `openrouter` / `moonshot` / `siliconflow` / `none` |

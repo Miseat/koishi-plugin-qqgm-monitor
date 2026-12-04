@@ -1,6 +1,6 @@
 {
   "name": "@nestim/koishi-plugin-qqgm-monitor",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "description": "Koishi AI 调用监控（依附 @nestim/koishi-plugin-qq-group-manager）：token/成本、P50/P95/P99、失败率、单消息 span，SQLite 存储。",
   "main": "index.js",
   "files": [
@@ -31,7 +31,8 @@
   },
   "koishi": {
     "description": "AI 监控：token/成本、延迟分位、失败率、单消息 span",
-    "category": "manage"
+    "category": "manage",
+    "webui": { "title": "监控", "icon": "monitor", "order": 10 }
   },
   "scripts": {
     "test": "node --test \"test/*.test.mjs\""

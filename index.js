@@ -199,6 +199,14 @@ function apply(ctx, config) {
     on('memory.committed', (payload) => {
       db.recordMemory(payload);
     });
+    on('moderation.action', (payload) => {
+      if (config.debug) logger.info(`[event] moderation.action ${payload.source} ${payload.action} group=${payload.groupId}`);
+      db.recordModerationAction(payload);
+    });
+    on('moderation.approval', (payload) => {
+      if (config.debug) logger.info(`[event] moderation.approval ${payload.ticketId} ${payload.status}`);
+      db.recordModerationApproval(payload);
+    });
 
     db.prune(config.retentionDays);
     pruneTimer = setInterval(() => db.prune(config.retentionDays), 6 * 3600_000);
@@ -287,6 +295,26 @@ function apply(ctx, config) {
       const lines = ['最近 7 天：'];
       for (const row of rows) {
         lines.push(`- ${row.day}：${row.calls} 次 / ${tokens(row.prompt_tokens + row.completion_tokens)} token / ${money(row.cost)}`);
+      }
+      await session.send(lines.join('\n'));
+      return;
+    }
+
+    if (key === 'mod' || key === 'moderation') {
+      const gid = arg ? String(arg) : String(session && session.guildId || '');
+      const rows = db.listModerationActions({ groupId: gid, limit: 10 });
+      if (!rows.length) {
+        await session.send(gid ? `群 ${gid} 暂无管控记录。` : '暂无管控记录。');
+        return;
+      }
+      const lines = [gid ? `群 ${gid} 最近 ${rows.length} 条管控记录：` : `最近 ${rows.length} 条管控记录：`];
+      for (const r of rows) {
+        const dt = new Date(r.at).toLocaleString('zh-CN', { hour12: false });
+        const tag = `${r.source === 'ai' ? 'AI' : '规则'}${r.dry_run ? '/演练' : ''}`;
+        const dur = r.duration_min ? ` ${r.duration_min}m` : '';
+        const ticket = r.ticket_id ? ` #${r.ticket_id}` : '';
+        const approver = r.approver_id ? ` 审批:${r.approver_id}` : '';
+        lines.push(`- [${dt}] [${tag}] ${r.user_name || r.user_id} → ${r.action}${dur}${ticket} (${r.status}${approver})：${r.reason || '-'}`);
       }
       await session.send(lines.join('\n'));
       return;

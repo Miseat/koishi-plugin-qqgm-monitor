@@ -105,7 +105,39 @@ test('没有数据时 summary 是零值，文本不报错', () => {
   try {
     const data = summary(db, { from: 0, to: Date.now() });
     assert.equal(data.calls, 0);
+    assert.equal(data.cache_hit_rate, 0);
     assert.equal(summaryText(data), '今天还没有 AI 调用数据。');
+  } finally {
+    db.close();
+    cleanup();
+  }
+});
+
+test('summary 计算全局与分群缓存命中率，并在文本输出中展示', () => {
+  const { db, cleanup } = tempDb();
+  try {
+    const t = Date.now();
+    db.recordStart({ callId: 'c1', traceId: 't1', kind: 'reply', groupId: 'g1', model: 'deepseek-chat', at: t });
+    db.recordEnd({
+      callId: 'c1', traceId: 't1', kind: 'reply', groupId: 'g1',
+      startedAt: t, endedAt: t + 100, modelMs: 100, status: 'ok',
+    }, { prompt: 1000, completion: 100, cache: 750, reasoning: 0 }, 0.01);
+    db.recordStart({ callId: 'c2', traceId: 't2', kind: 'reply', groupId: 'g2', model: 'deepseek-chat', at: t + 200 });
+    db.recordEnd({
+      callId: 'c2', traceId: 't2', kind: 'reply', groupId: 'g2',
+      startedAt: t + 200, endedAt: t + 300, modelMs: 100, status: 'ok',
+    }, { prompt: 1000, completion: 100, cache: 250, reasoning: 0 }, 0.01);
+    db.flush();
+
+    const data = summary(db, { from: t - 1000, to: t + 5000 });
+    assert.equal(data.cache_hit_rate, 0.5);
+    const g1 = data.groups.find((g) => g.group_id === 'g1');
+    const g2 = data.groups.find((g) => g.group_id === 'g2');
+    assert.equal(g1.cache_hit_rate, 0.75);
+    assert.equal(g2.cache_hit_rate, 0.25);
+    const text = summaryText(data);
+    assert.match(text, /命中率 50\.0%/);
+    assert.match(text, /缓存命中 75\.0%/);
   } finally {
     db.close();
     cleanup();

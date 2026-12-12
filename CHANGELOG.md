@@ -2,6 +2,17 @@
 
 本文件记录所有值得注意的变更。版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.3.0-1（实验预发布）
+
+### 新增
+
+- `summary()` 新增全局 `cache_hit_rate` 与分群 `prompt_tokens` / `cache_tokens` / `cache_hit_rate` 指标；
+- `[stats]` 与 `[stats] group <群号>` 指令输出同步展示总缓存命中率与分群缓存命中率。
+
+### 兼容性
+
+- 复用已有 `calls` / `daily_stats` 的 `cache_tokens` 与 `prompt_tokens` 列，无需改库迁移；实验分支 `exp/v1.3`，可按 tag `v1.3.0-1` 回滚。
+
 ## 1.2.0
 
 ### 新增
